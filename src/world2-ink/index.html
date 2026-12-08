@@ -1,0 +1,325 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Run — Stick-figure Explainer</title>
+<style>@font-face{font-family:Outfit;src:url(fonts/outfit.woff2) format('woff2');font-weight:100 900}html,body{margin:0;background:#F3F0EA}canvas{display:block}</style>
+</head><body><canvas id="c"></canvas>
+<script type="module">
+import { clamp, lerp, seg, ss, eo, back, spring, mulberry, TAU } from '/core/lib.js';
+
+const W = 1080, H = 1920, cv = document.getElementById('c'); cv.width = W; cv.height = H;
+const ctx = cv.getContext('2d');
+const PAPER = '#F3F0EA', INK = '#24242C', MUTE = '#9C978C', TINT = '#E2DDD2', ACC = '#EB4A2A';
+const DUR = 6.0, GY = 1330, M = 90, S = 13;                      // ground line y, margin, figure scale (px per rig unit)
+const LW = 8 * Math.sqrt((40 * S) / 380);                         // even-hose line weight
+const THIGH = 9 * S, SHIN = 9.5 * S, TORSO = 12 * S, NECK = 2 * S, HEADR = 3.6 * S, UPPER = 6.5 * S, FORE = 6.5 * S, LEAN = 0.3;
+const CYCLE = 0.6;                                               // seconds per stride pair at full speed
+
+// ---- the run cycle: key poses of one leg (phase, thigh angle forward +, knee flex) — a sprint, not a walk
+const LEG = [[0, 0.48, 0.18], [0.14, 0.08, 0.42], [0.30, -0.52, 0.20], [0.46, -0.32, 1.85], [0.66, 1.0, 2.1], [0.86, 0.82, 0.8]];
+function keyed(keys, f, col) {
+  f = ((f % 1) + 1) % 1; const n = keys.length; let i = n - 1;
+  for (let k = 0; k < n; k++) if (keys[k][0] <= f) i = k;
+  const k0 = keys[(i - 1 + n) % n], k1 = keys[i], k2 = keys[(i + 1) % n], k3 = keys[(i + 2) % n];
+  const t0 = k1[0], t1 = i + 1 < n ? k2[0] : 1 + k2[0], u = (f - t0) / (t1 - t0);
+  const p0 = k0[col], p1 = k1[col], p2 = k2[col], p3 = k3[col];
+  return 0.5 * (2 * p1 + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u + (-p0 + 3 * p1 - 3 * p2 + p3) * u * u * u);
+}
+
+// ---- time: the stride speeds up from a standing start; world position is integrated at a fixed step so renders repeat exactly
+const T_POP = -9, T_DIP = -9, T_GO = -1, T_FULL = -0.5;          // already sprinting when he lands in this world
+const rate = (t) => (t < T_GO ? 0 : ss(seg(t, T_GO, T_FULL)) * 0.8 + 0.2 * seg(t, T_GO, T_GO + 0.05)); // strides per CYCLE
+const STEP = 1 / 600, NS = Math.ceil(DUR / STEP) + 2, PH = new Float64Array(NS), X = new Float64Array(NS);
+const FOOT_V = 101.7 * S / 1;                                    // px/s the planted foot slides back at full speed (measured off the rig)
+const X0 = 300;                                                   // where he stands
+for (let i = 1; i < NS; i++) {
+  const t = i * STEP, r = rate(t);
+  PH[i] = PH[i - 1] + (r * STEP) / CYCLE;
+  X[i] = X[i - 1] + FOOT_V * r * STEP;
+}
+const at = (arr, t) => { const x = clamp(t / STEP, 0, NS - 2), i = Math.floor(x), u = x - i; return lerp(arr[i], arr[i + 1], u); };
+const LINE0 = X0, X_END = X0 + at(X, 5.25);                     // 33 m where he lands, 66 m where he leaps                   // the line runs from the margin to where he is at 7.75 s
+const NODES = 5;
+const T_LAND = 0.34, T_LEAP = 5.3;
+const SPEARS = [[2.0, -170], [2.5, 300], [3.0, 120]];             // on the 120 BPM grid     // [stick time on the beat, landing offset from where he is then]
+const T_SHOP = SPEARS[2][0] + 0.05;
+const T_CLASH = 4.0, T_ATK0 = 2.9;                                   // a lead soldier sprints up and thrusts; he parries on beat 8                                   // he hops the third one
+const airY = (t) => {
+  if (t < T_LAND) return -260 * (1 - (t / T_LAND) ** 2);                              // dropping in out of the flash
+  let y = 0;
+  const sq = (t - T_LAND) / 0.18; if (sq > 0 && sq < 1) y += 34 * Math.sin(Math.PI * sq);   // landing squash
+  const h = (t - (T_SHOP - 0.22)) / 0.5; if (h > 0 && h < 1) y -= 150 * Math.sin(Math.PI * h);   // the hop
+  if (t > T_LEAP) { const u = (t - T_LEAP) / (DUR - T_LEAP); y -= 380 * Math.sin(Math.PI * 0.5 * Math.min(1, u * 1.1)); }   // forward leap out
+  return y;
+};
+const E2 = (q) => q < 0.35 ? (q / 0.35) ** 0.5 : 1 - 0.15 * (q - 0.35) / 0.65;
+const camLag = (t) => 520 * (1 - eo(seg(t, 0, 1.0)));               // the camera catches up with him after the switch
+
+// ---- one figure's joints at time t (world space, feet on GY)
+function pose(t) {
+  const f = at(PH, t), w = ss(seg(t, T_GO - 0.1, T_GO + 0.45));   // standing -> running blend
+  const dip = Math.sin(Math.PI * seg(t, T_DIP, T_GO + 0.15)) * (1 - w) * 0.6;  // anticipation: a shallow dip before the go
+  const legAt = (g, k) => {
+    const th = lerp(k ? -0.08 : 0.1, keyed(LEG, g, 1), w) , fl = Math.max(0, lerp(0.05 + dip * 0.35, keyed(LEG, g, 2), w));
+    const kx = Math.sin(th) * THIGH, ky = Math.cos(th) * THIGH, sh = th - fl;
+    return { kx, ky, fx: kx + Math.sin(sh) * SHIN, fy: ky + Math.cos(sh) * SHIN };
+  };
+  const A = legAt(f, 0), B = legAt(f + 0.5, 1);
+  const stance = (g) => (((g % 1) + 1) % 1) < 0.3;
+  let hipY;
+  if (w < 1 || stance(f) || stance(f + 0.5)) hipY = -Math.max(A.fy, B.fy);
+  else { const g = ((f % 0.5) - 0.3) / 0.2; hipY = -Math.max(A.fy, B.fy) - 2.2 * S * Math.sin(Math.PI * clamp(g)) * w; }
+  const x = X0 + at(X, t), lean = LEAN * w + 0.12 * dip;
+  const hip = [x, GY + hipY];
+  const sh = [hip[0] + Math.sin(lean) * TORSO, hip[1] - Math.cos(lean) * TORSO];
+  const mid = [(hip[0] + sh[0]) / 2 - Math.cos(lean) * 0.06 * TORSO * w, (hip[1] + sh[1]) / 2 - Math.sin(lean) * 0.06 * TORSO * w]; // a slight curve in the spine
+  // head: lags a little behind the body's bob, but only rotates about the neck (never floats off it)
+  const nodHead = lean + 0.1 + 0.05 * Math.sin(TAU * (f * 2) - 1.2) * w;
+  const nk = [sh[0] + Math.sin(lean + 0.1) * NECK, sh[1] - Math.cos(lean + 0.1) * NECK];
+  const head = [nk[0] + Math.sin(nodHead) * HEADR, nk[1] - Math.cos(nodHead) * HEADR];
+  const armAt = (g, back) => {
+    const a = TAU * g, swR = -0.85 * Math.sin(a) + 0.15, swS = -0.12 - dip * 0.9 * (back ? 1 : 0.7);
+    const swing = lerp(swS, swR, w);
+    const fa = lerp(swing + (back ? -0.25 : 0.35), swing + 1.55 + 0.25 * Math.sin(a - 0.5), w);   // forearm trails the upper arm by a touch (phase -0.5 rad): the spring lag
+    const el = [sh[0] + Math.sin(swing) * UPPER, sh[1] + Math.cos(swing) * UPPER];
+    return { el, hand: [el[0] + Math.sin(fa) * FORE, el[1] + Math.cos(fa) * FORE * (w > 0.5 ? -1 : 1) * (w > 0.5 ? 1 : 1)] };
+  };
+  const arms = [armAt(f + 0.5, 1), armAt(f, 0)];
+  { const q = (t - (T_CLASH - 0.2)) / 0.55; if (q > 0 && q < 1) {              // the parry: near arm whips up and back across
+      const a = -2.4 + 2.0 * Math.sin(Math.PI * Math.min(1, q * 1.3)) * 0 + lerp(0.2, -2.6, E2(q)), el = [sh[0] + Math.sin(0.9) * UPPER, sh[1] - Math.cos(0.9) * UPPER * 0.2];
+      arms[1] = { el, hand: [el[0] + Math.sin(a + Math.PI) * -FORE, el[1] + Math.cos(a + Math.PI) * FORE] }; } }
+  const P = (L) => ({ knee: [hip[0] + L.kx, hip[1] + L.ky], foot: [hip[0] + L.fx, Math.min(hip[1] + L.fy, GY)] });
+  return { hip, sh, mid, nk, head, legs: [P(A), P(B)], arms, x };
+}
+
+// one limb = one quadratic curve from root to tip, the joint as control point (k ~ .8: it bends towards the joint without passing through)
+let BOIL = 0;
+const jit = (n) => (Math.sin(n * 127.1 + BOIL * 311.7) * 43758.5453 % 1) * 3;
+function limb(a, j, b, k = 0.78) {
+  const jx = jit(a[0] + j[1]), jy = jit(j[0] - b[1]); j = [j[0] + jx, j[1] + jy];
+  // one smooth hose from root to tip; both handles lean towards the joint, so a bend reads as a rounded knee or elbow, never a corner or a bracket
+  ctx.beginPath(); ctx.moveTo(a[0], a[1]);
+  ctx.bezierCurveTo(lerp(a[0], j[0], k), lerp(a[1], j[1], k), lerp(b[0], j[0], k), lerp(b[1], j[1], k), b[0], b[1]); ctx.stroke();
+}
+function figure(p, grow, col = INK, lw = LW, sword = true) {
+  ctx.save();
+  ctx.translate(p.x, GY); ctx.scale(grow, grow); ctx.translate(-p.x, -GY);       // grows out of the ground line
+  ctx.strokeStyle = col; ctx.lineWidth = lw * Math.max(0.35, grow); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  // far limbs first, near limbs last: one ink, one weight
+  limb(p.sh, p.arms[1].el, p.arms[1].hand);
+  limb(p.hip, p.legs[1].knee, p.legs[1].foot);
+  ctx.beginPath(); ctx.moveTo(p.hip[0], p.hip[1]); ctx.quadraticCurveTo(p.mid[0], p.mid[1], p.nk[0], p.nk[1]); ctx.stroke();   // spine + neck: one hose
+  limb(p.hip, p.legs[0].knee, p.legs[0].foot);
+  limb(p.sh, p.arms[0].el, p.arms[0].hand);
+  if (sword) {  // a sword in the near hand: blade carries on from the forearm, cross-guard at the fist
+    const h = p.arms[0].hand, e = p.arms[0].el, dx = h[0] - e[0], dy = h[1] - e[1], L = Math.hypot(dx, dy) || 1, ux = dx / L, uy = dy / L;
+    const tip = [h[0] + ux * 13 * S, h[1] + uy * 13 * S], pom = [h[0] - ux * 2.4 * S, h[1] - uy * 2.4 * S];
+    ctx.lineWidth = lw * 0.62; ctx.beginPath(); ctx.moveTo(pom[0], pom[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke();
+    ctx.lineWidth = lw * 0.8; ctx.beginPath(); ctx.moveTo(h[0] - uy * 2.2 * S, h[1] + ux * 2.2 * S); ctx.lineTo(h[0] + uy * 2.2 * S, h[1] - ux * 2.2 * S); ctx.stroke();
+    ctx.lineWidth = lw;
+  }
+  // head: paper disc with an ink ring, sitting on the neck with no gap
+  ctx.beginPath(); ctx.arc(p.head[0], p.head[1], HEADR, 0, TAU); ctx.fillStyle = PAPER; ctx.fill(); ctx.stroke();
+  if (sword) { ctx.lineWidth = lw * 0.55; ctx.beginPath(); ctx.arc(p.head[0], p.head[1], HEADR, Math.PI * 1.05, Math.PI * 1.75); ctx.stroke(); ctx.beginPath(); ctx.moveTo(p.head[0] - HEADR * 0.95, p.head[1] - HEADR * 0.25); ctx.lineTo(p.head[0] - HEADR * 2.1, p.head[1] + HEADR * 0.2); ctx.stroke(); }   // a headband with a tail
+  ctx.restore();
+}
+
+// the paper: one flat warm sheet with a very fine grain (±3 levels), drawn once
+const paper = document.createElement('canvas'); paper.width = W; paper.height = H;
+{ const g = paper.getContext('2d'), im = g.createImageData(W, H), R = mulberry(7);
+  for (let i = 0; i < W * H; i++) { const d = Math.round((R() - 0.5) * 6); im.data[i * 4] = 0xF3 + d; im.data[i * 4 + 1] = 0xF0 + d; im.data[i * 4 + 2] = 0xEA + d; im.data[i * 4 + 3] = 255; }
+  g.putImageData(im, 0, 0); }
+
+const camAt = (t) => X0 + at(X, t) - 330 - camLag(t);              // starts where the portal left him, then settles        // track him, stop when the end of the line is framed
+
+function type(t) {
+  const out = [];
+  const a1 = 1, a2 = 1;
+  const meters = 33 + Math.round(33 * clamp((X0 + at(X, t) - LINE0) / (X_END - LINE0)));
+  const done = false;
+  ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+  ctx.globalAlpha = a1; ctx.fillStyle = MUTE; ctx.font = '500 40px Outfit'; ctx.letterSpacing = '5px';
+  ctx.fillText('DISTANCE', M, 300 - 14 * (1 - eo(a1))); ctx.letterSpacing = '0px';
+  const pop = done ? 1 + 0.08 * (1 - spring(t - tDone, 9, 0.35)) : 1;
+  ctx.globalAlpha = a2; ctx.fillStyle = done ? ACC : INK; ctx.font = `600 ${Math.round(170 * pop)}px Outfit`; ctx.letterSpacing = '-3px';
+  const big = `${meters} m`; ctx.fillText(big, M, 470 - 22 * (1 - eo(a2))); ctx.letterSpacing = '0px';
+  ctx.globalAlpha = 1;
+  out.push({ id: 'label', text: 'DISTANCE', x0: M, y0: 270, x1: M + 200, y1: 305, pass: false });
+  out.push({ id: 'count', text: 'counter', x0: M, y0: 330, x1: M + 520, y1: 480, pass: true });
+  return out;
+}
+let tDone = Infinity;
+for (let t = 0; t < DUR; t += 1 / 600) if (X0 + at(X, t) >= X_END) { tDone = t; break; }
+
+const GY2 = GY - 560, SC2 = 0.4, NA = 19;
+function soldier(i, t, cam) {
+  const R = mulberry(31 + i * 7), off = R() * 0.6, spread = 2600, lag = R() * 90;
+  const q = pose(t + off);                                         // the same rig, its own phase
+  const wx = cam + ((i / NA) * spread + R() * 60) - 700 - lag + 40 * Math.sin(t * (0.8 + R()) + i);
+  const sx = (v) => wx + (v[0] - q.x) * SC2, sy = (v) => GY2 + (v[1] - GY) * SC2;
+  const T = (v) => [sx(v), sy(v)];
+  const m = { x: wx, hip: T(q.hip), sh: T(q.sh), mid: T(q.mid), nk: T(q.nk), head: T(q.head),
+    legs: q.legs.map((l) => ({ knee: T(l.knee), foot: T(l.foot) })), arms: q.arms.map((a) => ({ el: T(a.el), hand: T(a.hand) })) };
+  return { m, spear: R() < 0.75, tilt: -0.5 - R() * 0.3 };
+}
+function army(t, cam) {
+  ctx.strokeStyle = TINT; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(cam - 100, GY2); ctx.lineTo(cam + W + 100, GY2); ctx.stroke();
+  const HR = HEADR;
+  for (let i = 0; i < NA; i++) {
+    const { m, spear, tilt } = soldier(i, t, cam);
+    if (m.x < cam - 200 || m.x > cam + W + 200) continue;
+    ctx.save(); ctx.translate(m.x, GY2); ctx.scale(1, 1); ctx.translate(-m.x, -GY2);
+    // reuse the figure drawer at a smaller scale: shrink the head radius for it
+    const savedHead = m.head; ctx.strokeStyle = MUTE; ctx.lineWidth = LW * 0.55; ctx.lineCap = 'round';
+    limb(m.sh, m.arms[1].el, m.arms[1].hand); limb(m.hip, m.legs[1].knee, m.legs[1].foot);
+    ctx.beginPath(); ctx.moveTo(m.hip[0], m.hip[1]); ctx.quadraticCurveTo(m.mid[0], m.mid[1], m.nk[0], m.nk[1]); ctx.stroke();
+    limb(m.hip, m.legs[0].knee, m.legs[0].foot); limb(m.sh, m.arms[0].el, m.arms[0].hand);
+    ctx.beginPath(); ctx.arc(savedHead[0], savedHead[1], HR * SC2, 0, TAU); ctx.fillStyle = PAPER; ctx.fill(); ctx.stroke();
+    if (spear) {  // held forward and up, a small spearhead at the tip
+      const h = m.arms[0].hand, L = 16 * S * SC2, ux = Math.sin(0.55 + tilt * 0.2), uy = -Math.cos(0.55 + tilt * 0.2);
+      const tip = [h[0] + ux * L * 0.7, h[1] + uy * L * 0.7], butt = [h[0] - ux * L * 0.3, h[1] - uy * L * 0.3];
+      ctx.lineWidth = LW * 0.38; ctx.beginPath(); ctx.moveTo(butt[0], butt[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke();
+      ctx.fillStyle = MUTE; ctx.beginPath(); ctx.moveTo(tip[0] + ux * 16, tip[1] + uy * 16); ctx.lineTo(tip[0] - uy * 6, tip[1] + ux * 6); ctx.lineTo(tip[0] + uy * 6, tip[1] - ux * 6); ctx.closePath(); ctx.fill(); }
+    ctx.restore();
+  }
+}
+// ---------------------------------------------------------------- the battlefield
+const GYM = GY - 300, SCM = 0.56;                                    // a midground line where pairs fight
+function stick(cx, gy, sc, dir, ph, t, weapon, col, lw) {          // a compact fighter: wide stance, weapon arm swinging
+  const k = sc * S, sw = Math.sin(t * 7 + ph), bob = Math.abs(Math.sin(t * 7 + ph)) * 4 * sc;
+  const hip = [cx, gy - 18 * k - bob], sh = [cx + dir * 2 * k, gy - 30 * k - bob], hd = [cx + dir * 3 * k, gy - 35.5 * k - bob];
+  ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.lineCap = 'round';
+  limb(hip, [cx - dir * 5 * k, gy - 9 * k], [cx - dir * 8 * k, gy]); limb(hip, [cx + dir * 6 * k, gy - 9 * k], [cx + dir * 9 * k, gy]);
+  ctx.beginPath(); ctx.moveTo(hip[0], hip[1]); ctx.lineTo(sh[0], sh[1]); ctx.stroke();
+  const a = dir * (0.9 + 0.9 * sw), el = [sh[0] + dir * 4 * k, sh[1] + 3 * k], hand = [el[0] + Math.sin(a) * 6 * k, el[1] - Math.cos(a) * 6 * k];
+  limb(sh, el, hand); limb(sh, [sh[0] - dir * 3 * k, sh[1] + 5 * k], [sh[0] - dir * 1 * k, sh[1] + 10 * k]);
+  ctx.beginPath(); ctx.arc(hd[0], hd[1], 3.4 * k, 0, TAU); ctx.fillStyle = PAPER; ctx.fill(); ctx.stroke();
+  const L = (weapon === 'spear' ? 15 : 10) * k; ctx.lineWidth = lw * 0.7;
+  ctx.beginPath(); ctx.moveTo(hand[0] - Math.sin(a) * L * 0.2, hand[1] + Math.cos(a) * L * 0.2); ctx.lineTo(hand[0] + Math.sin(a) * L, hand[1] - Math.cos(a) * L); ctx.stroke();
+  return [hand[0] + Math.sin(a) * L, hand[1] - Math.cos(a) * L];
+}
+function battlefield(t, cam) {
+  // smoke: pale washes drifting across (one pale tone, no colour)
+  for (let i = 0; i < 7; i++) { const R = mulberry(70 + i), x = cam * 0.5 + ((i * 420 + t * (30 + 40 * R())) % 2600) - 600, y = GYM - 260 - 200 * R(), r = 220 + 160 * R();
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, 'rgba(226,221,210,0.75)'); g.addColorStop(1, 'rgba(226,221,210,0)'); ctx.fillStyle = g; ctx.fillRect(x - r, y - r, 2 * r, 2 * r); }
+  // banners on poles along the midground, waving
+  for (let i = Math.floor((cam - 600) / 520); i < Math.floor((cam + W + 600) / 520) + 1; i++) {
+    const R = mulberry(200 + i), x = i * 520 + 180 * R(); if (R() < 0.35) continue;
+    const top = GYM - 330 - 80 * R(), wv = Math.sin(t * 5 + i);
+    ctx.strokeStyle = MUTE; ctx.lineWidth = 5; ctx.beginPath(); ctx.moveTo(x, GYM); ctx.lineTo(x, top); ctx.stroke();
+    ctx.fillStyle = TINT; ctx.strokeStyle = MUTE; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x, top); ctx.quadraticCurveTo(x + 60, top + 10 + 10 * wv, x + 120, top + 28 + 14 * wv); ctx.lineTo(x, top + 70); ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  ctx.strokeStyle = TINT; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(cam - 100, GYM); ctx.lineTo(cam + W + 100, GYM); ctx.stroke();
+  // pairs fighting on the midground line: blades meet in rhythm, a small ink spark where they cross
+  for (let i = Math.floor((cam - 400) / 360); i < Math.floor((cam + W + 400) / 360) + 1; i++) {
+    const R = mulberry(400 + i); if (R() < 0.25) continue;
+    const x = i * 360 + 120 * R(), ph = R() * 6, w1 = R() < 0.5 ? 'spear' : 'sword', w2 = R() < 0.5 ? 'spear' : 'sword';
+    const a = stick(x - 55, GYM, SCM, 1, ph, t, w1, MUTE, LW * 0.6), b = stick(x + 55, GYM, SCM, -1, ph + Math.PI, t, w2, MUTE, LW * 0.6);
+    const c = Math.cos(t * 7 + ph); if (c > 0.85) { ctx.strokeStyle = INK; ctx.lineWidth = 3; const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+      for (let r = 0; r < 6; r++) { const an = r * TAU / 6; ctx.beginPath(); ctx.moveTo(mx + Math.cos(an) * 8, my + Math.sin(an) * 8); ctx.lineTo(mx + Math.cos(an) * 22, my + Math.sin(an) * 22); ctx.stroke(); } }
+  }
+  // arrow volleys arcing over on the beats
+  for (const tv of [0.5, 1.5, 3.5, 4.5]) { const age = t - tv; if (age < 0 || age > 1.3) continue;
+    for (let k = 0; k < 9; k++) { const R = mulberry(500 + k + tv * 10), u = age / 1.3, x0 = cam - 200 + 160 * R(), x1 = cam + W + 200 - 300 * R();
+      const x = lerp(x0, x1, u), y = lerp(GYM - 500, GYM - 80, u) - 520 * Math.sin(Math.PI * u) - 60 * R();
+      const dx = x1 - x0, dy = (GYM - 80) - (GYM - 500) - 520 * Math.PI * Math.cos(Math.PI * u), L = Math.hypot(dx, dy), ux = dx / L, uy = dy / L;
+      ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x - ux * 46, y - uy * 46); ctx.lineTo(x, y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x - ux * 46, y - uy * 46); ctx.lineTo(x - ux * 54 - uy * 8, y - uy * 54 + ux * 8); ctx.moveTo(x - ux * 46, y - uy * 46); ctx.lineTo(x - ux * 54 + uy * 8, y - uy * 54 - ux * 8); ctx.stroke(); } }
+}
+function foreground(t, cam) {                                        // debris streaming past in the lower third, faster than the ground (parallax)
+  const par = 1.35, base = cam * par;
+  for (let i = Math.floor((base - 300) / 230); i < Math.floor((base + W + 300) / 230) + 1; i++) {
+    const R = mulberry(900 + i), kind = R(), x = i * 230 + 100 * R() - base + cam, y = GY + 170 + 260 * R();
+    ctx.strokeStyle = INK; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    if (kind < 0.35) { for (let b = -2; b <= 2; b++) { ctx.beginPath(); ctx.moveTo(x + b * 9, y); ctx.quadraticCurveTo(x + b * 12, y - 30, x + b * 16 + 6, y - 55 - 10 * R()); ctx.stroke(); } }   // grass tuft
+    else if (kind < 0.6) { ctx.beginPath(); ctx.ellipse(x, y - 20, 48, 30, -0.2, 0, TAU); ctx.fillStyle = PAPER; ctx.fill(); ctx.stroke(); ctx.beginPath(); ctx.arc(x, y - 20, 8, 0, TAU); ctx.stroke(); }   // fallen shield
+    else if (kind < 0.82) { const a = -0.5 + 0.4 * R(); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.sin(a) * 240, y - Math.cos(a) * 240); ctx.stroke(); }   // a spear stuck in the ground
+    else { ctx.fillStyle = INK; for (let d = 0; d < 6; d++) { const R2 = mulberry(990 + i * 7 + d); ctx.beginPath(); ctx.arc(x + 60 * (R2() - 0.5), y - 20 * R2(), 3 + 6 * R2(), 0, TAU); ctx.fill(); } }   // ink splatter
+  }
+}
+// ---------------------------------------------------------------- the duel: a lead soldier closes in on his ground line and thrusts on beat 8
+function duel(t) {
+  if (t < T_ATK0 || t > T_CLASH + 1.4) return;
+  const hx = X0 + at(X, t), u = clamp((t - T_ATK0) / (T_CLASH - T_ATK0));
+  const sc = 0.82;
+  if (t < T_CLASH) {                                                  // closing in from behind, spear levelled
+    const x = lerp(hx - 900, hx - 210, E3(u));
+    const q = pose(t + 0.17); const T = (v) => [x + (v[0] - q.x) * sc, GY + (v[1] - GY) * sc];
+    const m = { hip: T(q.hip), sh: T(q.sh), mid: T(q.mid), nk: T(q.nk), head: T(q.head), legs: q.legs.map((l) => ({ knee: T(l.knee), foot: T(l.foot) })), arms: q.arms.map((a) => ({ el: T(a.el), hand: T(a.hand) })) };
+    ctx.strokeStyle = '#55534f'; ctx.lineWidth = LW * 0.85; ctx.lineCap = 'round';
+    limb(m.sh, m.arms[1].el, m.arms[1].hand); limb(m.hip, m.legs[1].knee, m.legs[1].foot);
+    ctx.beginPath(); ctx.moveTo(m.hip[0], m.hip[1]); ctx.quadraticCurveTo(m.mid[0], m.mid[1], m.nk[0], m.nk[1]); ctx.stroke();
+    limb(m.hip, m.legs[0].knee, m.legs[0].foot); limb(m.sh, m.arms[0].el, m.arms[0].hand);
+    ctx.beginPath(); ctx.arc(m.head[0], m.head[1], HEADR * sc, 0, TAU); ctx.fillStyle = PAPER; ctx.fill(); ctx.stroke();
+    const thrust = E3(clamp((t - (T_CLASH - 0.3)) / 0.3)), sp0 = [m.sh[0] - 60, m.sh[1] + 40], sp1 = [m.sh[0] + 250 + 160 * thrust, m.sh[1] + 10 - 40 * thrust];
+    ctx.lineWidth = LW * 0.6; ctx.beginPath(); ctx.moveTo(sp0[0], sp0[1]); ctx.lineTo(sp1[0], sp1[1]); ctx.stroke();
+    ctx.fillStyle = '#55534f'; ctx.beginPath(); ctx.moveTo(sp1[0] + 34, sp1[1] - 4); ctx.lineTo(sp1[0], sp1[1] - 12); ctx.lineTo(sp1[0], sp1[1] + 10); ctx.closePath(); ctx.fill();
+  } else {                                                            // parried: he tumbles backwards and down, the spear spins away
+    const v = t - T_CLASH, x = hx - 230 - 420 * v, rot = -Math.min(1.45, 4.2 * v), lift = Math.max(0, 160 * v - 260 * v * v);
+    const k = sc * S, fade = clamp(1 - (v - 0.6) / 0.6);
+    ctx.save(); ctx.globalAlpha = fade; ctx.translate(x, GY - lift); ctx.rotate(rot); ctx.strokeStyle = '#55534f'; ctx.lineWidth = LW * 0.85; ctx.lineCap = 'round';
+    limb([0, -18 * k], [-5 * k, -9 * k], [-9 * k, 0]); limb([0, -18 * k], [5 * k, -9 * k], [4 * k, 0]);
+    ctx.beginPath(); ctx.moveTo(0, -18 * k); ctx.lineTo(0, -31 * k); ctx.stroke();
+    limb([0, -30 * k], [-7 * k, -34 * k], [-12 * k, -29 * k]); limb([0, -30 * k], [7 * k, -33 * k], [11 * k, -38 * k]);
+    ctx.beginPath(); ctx.arc(0, -35.5 * k, HEADR * sc, 0, TAU); ctx.fillStyle = PAPER; ctx.fill(); ctx.stroke(); ctx.restore();
+  }
+  // the clash: an ink burst where blade meets spear
+  const cv = t - T_CLASH; if (cv >= 0 && cv < 0.35) { const cx = hx + 150, cy = GY - 330, e = cv / 0.35;
+    ctx.strokeStyle = INK; ctx.lineWidth = 7 * (1 - e) + 2;
+    for (let r = 0; r < 10; r++) { const an = r * TAU / 10 + 0.3; ctx.beginPath(); ctx.moveTo(cx + Math.cos(an) * (20 + 60 * e), cy + Math.sin(an) * (20 + 60 * e)); ctx.lineTo(cx + Math.cos(an) * (60 + 150 * e), cy + Math.sin(an) * (60 + 150 * e)); ctx.stroke(); }
+    ctx.fillStyle = INK; ctx.beginPath(); ctx.arc(cx, cy, 14 * (1 - e), 0, TAU); ctx.fill(); }
+}
+const E3 = (q) => 1 - (1 - q) ** 3;
+function spears(t, cam) {
+  for (const [ts, off] of SPEARS) {
+    const tl = ts - 0.75; if (t < tl) continue;
+    const landX = X0 + at(X, ts) + off, startX = landX - 380, startY = GY - 575 - 90;
+    const u = clamp((t - tl) / 0.75), x = lerp(startX, landX, u), y = lerp(startY, GY - 60, u) - 260 * Math.sin(Math.PI * u);
+    const vx = landX - startX, vy = (GY - 60 - startY) - 260 * Math.PI * Math.cos(Math.PI * u);
+    let ang = Math.atan2(vy, vx); if (u >= 1) ang = Math.atan2(GY - 60 - startY + 260 * Math.PI, landX - startX);
+    const quiver = u >= 1 ? 0.09 * Math.exp(-(t - ts) * 5) * Math.sin((t - ts) * 60) : 0;
+    const L = 300;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(ang + quiver);
+    ctx.strokeStyle = INK; ctx.lineWidth = LW * 0.55; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-L * 0.8, 0); ctx.lineTo(L * 0.2, 0); ctx.stroke();
+    ctx.fillStyle = INK; ctx.beginPath(); ctx.moveTo(L * 0.2 + 34, 0); ctx.lineTo(L * 0.2, -11); ctx.lineTo(L * 0.2, 11); ctx.closePath(); ctx.fill();
+    ctx.restore();
+    if (u >= 1 && t - ts < 0.4) { ctx.strokeStyle = MUTE; ctx.lineWidth = 3; ctx.globalAlpha = 1 - (t - ts) / 0.4;   // a puff of grit where it strikes
+      for (const d of [-1, 1]) { ctx.beginPath(); ctx.moveTo(landX + d * 10, GY - 4); ctx.lineTo(landX + d * (30 + 60 * (t - ts) / 0.4), GY - 30 - 40 * (t - ts) / 0.4); ctx.stroke(); } ctx.globalAlpha = 1; }
+  }
+}
+window.DUR = DUR;
+window.TEXTS = (t) => type(t);
+window.render = (t) => {
+  BOIL = Math.floor(t * 12);
+  ctx.drawImage(paper, 0, 0);
+  const cam = camAt(t), p = pose(t);
+  const push = Math.sin(Math.PI * clamp((t - (T_CLASH - 0.5)) / 1.4)) ** 2, shk = t > T_CLASH && t < T_CLASH + 0.25 ? (1 - (t - T_CLASH) / 0.25) : 0;
+  ctx.save(); ctx.translate(p.hip[0] - cam, p.hip[1] - 200); ctx.scale(1 + 0.14 * push, 1 + 0.14 * push); ctx.translate(-(p.hip[0] - cam), -(p.hip[1] - 200));
+  ctx.translate(16 * shk * Math.sin(t * 95), 10 * shk * Math.cos(t * 80));
+  ctx.translate(-cam, 0);
+  army(t, cam);
+  battlefield(t, cam);
+  // the system line, its nodes, and the accent run behind the runner (round front, like liquid in a tube)
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = TINT; ctx.lineWidth = 5; ctx.beginPath(); ctx.moveTo(-200, GY); ctx.lineTo(X_END + 2400, GY); ctx.stroke();
+  const runTo = clamp(p.hip[0], LINE0, X_END);
+  if (t > T_GO && runTo > LINE0 + 1) { ctx.strokeStyle = ACC; ctx.lineWidth = 7; ctx.beginPath(); ctx.moveTo(LINE0, GY); ctx.lineTo(runTo, GY); ctx.stroke(); }
+  for (let i = 0; i < NODES; i++) {
+    const nx = lerp(LINE0, X_END, i / (NODES - 1));
+    let tf = Infinity; for (let tt = T_GO; tt < DUR; tt += 1 / 120) if (X0 + at(X, tt) >= nx) { tf = tt; break; }
+    const k = t >= tf ? spring(t - tf, 10, 0.4) : 0, r = 11 + 5 * Math.max(0, k - 1 + 0.2) ;
+    ctx.beginPath(); ctx.arc(nx, GY, 11, 0, TAU); ctx.fillStyle = PAPER; ctx.fill();
+    ctx.lineWidth = 4; ctx.strokeStyle = k > 0 ? ACC : TINT; ctx.stroke();
+    if (k > 0) { ctx.beginPath(); ctx.arc(nx, GY, Math.max(0, 7 * Math.min(1.2, k)), 0, TAU); ctx.fillStyle = ACC; ctx.fill(); }
+    void r;
+  }
+  duel(t);
+  ctx.save(); ctx.translate(0, airY(t)); figure(p, 1); ctx.restore();
+  spears(t, cam);
+  foreground(t, cam);
+  // landing: a small red tick where his feet meet the line
+  const lk = seg(t, T_LAND, T_LAND + 0.35); if (lk > 0 && lk < 1) { ctx.strokeStyle = ACC; ctx.lineWidth = 6; ctx.globalAlpha = 1 - lk; ctx.beginPath(); ctx.arc(X0 + at(X, T_LAND), GY, 30 + 90 * eo(lk), Math.PI, TAU); ctx.stroke(); ctx.globalAlpha = 1; }
+  ctx.restore();
+  type(t);
+};
+document.fonts.load('600 40px Outfit').then(() => document.fonts.ready).then(() => { window.READY = true; });
+</script></body></html>
